@@ -33,8 +33,18 @@ const DEFAULT_SETTINGS = {
   model: PROVIDERS.deepseek.model,
   subject: '',
   temperature: 0.2,
-  maxTokens: 1024,
-  timeout: 25000,
+  // 思考模式的思维链也计入 max_tokens，给足预算避免被截断；超时同样要放宽
+  maxTokens: 4096,
+  timeout: 45000,
+  // auto = 跟随模型默认（deepseek-flash 默认开启思考）；off / low / high / max
+  thinking: 'auto',
+  // 识图：留空时沿用上面主接口的地址 / Key / 模型
+  visionModel: '',
+  visionBaseUrl: '',
+  visionApiKey: '',
+  // 低于该置信度视为没把握
+  minConfidence: 0.35,
+  guessWhenUnsure: false,
   port: 8787,
 };
 
@@ -67,13 +77,23 @@ function toAiConfig(settings) {
       apiKey: settings.apiKey,
       model: settings.model,
       temperature: Number(settings.temperature) || 0.2,
-      maxTokens: Number(settings.maxTokens) || 1024,
-      timeout: Number(settings.timeout) || 25000,
+      maxTokens: Number(settings.maxTokens) || 4096,
+      timeout: Number(settings.timeout) || 45000,
+      thinking: settings.thinking || 'auto',
       jsonMode: true,
+    },
+    vision: {
+      model: settings.visionModel || '',
+      baseUrl: settings.visionBaseUrl || '',
+      apiKey: settings.visionApiKey || '',
     },
     subject: settings.subject || '',
     bank: { cache: true, cacheLimit: 500, enabled: false, url: '' },
-    answer: { retry: 0 },
+    answer: {
+      retry: 0,
+      confidence: Number.isFinite(Number(settings.minConfidence)) ? Number(settings.minConfidence) : 0.35,
+      guessWhenUnsure: settings.guessWhenUnsure === true || settings.guessWhenUnsure === 'true',
+    },
   });
 }
 
@@ -133,6 +153,9 @@ function sendHtml(res, html) {
   res.end(html);
 }
 
+/** 图片题优化会把 base64 图片放进请求体，单题可能上万张字符，1MB 远远不够 */
+const MAX_ANSWER_BODY = 32 * 1024 * 1024;
+
 function readBody(req, limit = 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -172,6 +195,25 @@ function settingsPage(settings) {
     .map(([k, v]) => `<option value="${k}" data-base="${v.baseUrl}" data-model="${v.model}">${v.label}</option>`)
     .join('');
   const configured = !!settings.apiKey;
+  const thinkingMode = ['auto', 'off', 'low', 'high', 'max'].includes(String(settings.thinking))
+    ? String(settings.thinking)
+    : 'auto';
+  const thinkingOptions = [
+    ['auto', '自动（跟随模型默认；deepseek-flash 默认开启思考，推荐）'],
+    ['off', '关闭思考（更快，但推理题正确率明显下降）'],
+    ['low', '思考：低'],
+    ['high', '思考：高'],
+    ['max', '思考：最大'],
+  ]
+    .map(([v, label]) => `<option value="${v}"${thinkingMode === v ? ' selected' : ''}>${label}</option>`)
+    .join('');
+  const guessWhenUnsure = settings.guessWhenUnsure === true || settings.guessWhenUnsure === 'true';
+  const guessOptions = [
+    ['false', '不提交（正确率优先，留给其它题库/人工）'],
+    ['true', '仍按最可能答案提交'],
+  ]
+    .map(([v, label]) => `<option value="${v}"${(v === 'true') === guessWhenUnsure ? ' selected' : ''}>${label}</option>`)
+    .join('');
   return `<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -212,13 +254,29 @@ function settingsPage(settings) {
     <label>API Key</label>
     <input id="apiKey" type="password" value="${escapeAttr(settings.apiKey)}" placeholder="sk-...">
     <label>模型</label>
-    <input id="model" value="${escapeAttr(settings.model)}" placeholder="deepseek-chat">
+    <input id="model" value="${escapeAttr(settings.model)}" placeholder="deepseek-flash">
+    <div class="hint">DeepSeek 现用名：<code>deepseek-flash</code>（支持看图、默认开启思考）或 <code>deepseek-v4-pro</code>（纯文本）。旧名 deepseek-chat 已退役，提交后不会进入思考模式。</div>
+    <label>思考强度（仅 DeepSeek 官方接口生效）</label>
+    <select id="thinking">${thinkingOptions}</select>
+    <div class="hint">思考模式的思维链也计入 max_tokens，所以 max_tokens 不要小于 2048。专业课/计算题请保持开启。</div>
     <label>科目提示（可留空，填了更准）</label>
-    <input id="subject" value="${escapeAttr(settings.subject)}" placeholder="例如：马克思主义基本原理">
+    <input id="subject" value="${escapeAttr(settings.subject)}" placeholder="例如：电路分析 / 数据结构 / 马克思主义基本原理">
     <div class="row">
       <div><label>temperature</label><input id="temperature" type="number" step="0.1" min="0" max="2" value="${settings.temperature}"></div>
-      <div><label>max_tokens</label><input id="maxTokens" type="number" step="64" min="64" value="${settings.maxTokens}"></div>
+      <div><label>max_tokens</label><input id="maxTokens" type="number" step="64" min="256" value="${settings.maxTokens}"></div>
     </div>
+    <div class="row">
+      <div><label>最低置信度（0~1）</label><input id="minConfidence" type="number" step="0.05" min="0" max="1" value="${settings.minConfidence}"></div>
+      <div><label>低于最低置信度时</label><select id="guessWhenUnsure">${guessOptions}</select></div>
+    </div>
+    <div class="hint">置信度由模型自评；选「不提交」时 OCS 会视为未搜到，不会把猜测当答案填上去。</div>
+    <label>识图模型（题目含图片时使用；留空沿用主模型）</label>
+    <input id="visionModel" value="${escapeAttr(settings.visionModel)}" placeholder="deepseek-flash（DeepSeek 支持看图的模型）">
+    <div class="row">
+      <div><label>识图接口地址（可选）</label><input id="visionBaseUrl" value="${escapeAttr(settings.visionBaseUrl)}" placeholder="留空 = 沿用主接口地址"></div>
+      <div><label>识图 API Key（可选）</label><input id="visionApiKey" type="password" value="${escapeAttr(settings.visionApiKey)}" placeholder="留空 = 沿用主 API Key"></div>
+    </div>
+    <div class="hint">DeepSeek 只有 <code>deepseek-flash</code> 支持图片输入；主模型用其它服务商时，这里单独填一个视觉模型（如 qwen-vl-plus / glm-4v-flash）。</div>
     <div class="actions">
       <button class="primary" id="save">保存</button>
       <button id="test">测试连接</button>
@@ -231,6 +289,7 @@ function settingsPage(settings) {
     <label style="margin-top:0">粘到 OCS →「通用 → 全局设置 → 题库配置」里</label>
     <pre id="json"></pre>
     <div class="hint">如果 OCS 弹「域名不在白名单」的警告，点确定忽略即可（本地服务不走 GM 请求）。</div>
+    <div class="hint">⚠️ 旧配置没有 <code>images</code> 字段，看不到图片题。请点「复制 OCS 题库配置」重新粘贴一次；并在 OCS 高级设置里确认「图片题优化」已勾选（需要 OCS 5.x）。</div>
   </div>
 
   <div class="card">
@@ -265,13 +324,20 @@ function setStatus(text, cls) {
   statusEl.className = 'status ' + (cls || '');
 }
 function current() {
+  const mc = Number($('minConfidence').value);
   return {
     baseUrl: $('baseUrl').value.trim(),
     apiKey: $('apiKey').value.trim(),
     model: $('model').value.trim(),
     subject: $('subject').value.trim(),
     temperature: Number($('temperature').value) || 0.2,
-    maxTokens: Number($('maxTokens').value) || 1024,
+    maxTokens: Number($('maxTokens').value) || 4096,
+    thinking: $('thinking').value,
+    minConfidence: Number.isFinite(mc) ? mc : 0.35,
+    guessWhenUnsure: $('guessWhenUnsure').value === 'true',
+    visionModel: $('visionModel').value.trim(),
+    visionBaseUrl: $('visionBaseUrl').value.trim(),
+    visionApiKey: $('visionApiKey').value.trim(),
   };
 }
 $('provider').addEventListener('change', (e) => {
@@ -317,7 +383,17 @@ export function buildWrapperTemplate(port = 8787) {
     type: 'fetch',
     responseType: 'json',
     headers: { 'Content-Type': 'application/json' },
-    data: { title: '${title}', options: '${options}', type: '${type}' },
+    data: {
+      title: '${title}',
+      options: '${options}',
+      type: '${type}',
+      // 图片题优化（OCS 5.x）：题干/选项里的图片 URL 换成 图片1、图片2… 的版本
+      suggestion_title: '${suggestion_title}',
+      suggestion_options: '${suggestion_options}',
+      // images 是 base64 data URL 数组，必须用字段处理器原样取 env.images，
+      // 不能用 "${images}" 字符串替换（会被逗号拼接，破坏 data URL）
+      images: { handler: 'return (env) => env.images' },
+    },
     handler: 'return (res) => (res && res.answer ? [res.question, res.answer] : undefined)',
   };
 }
@@ -332,7 +408,21 @@ export function createServer({ settingsProvider = readSettings, settingsWriter =
 
   function getAnswerer() {
     const settings = settingsProvider();
-    const key = `${settings.baseUrl}|${settings.apiKey}|${settings.model}|${settings.temperature}|${settings.maxTokens}`;
+    const key = JSON.stringify([
+      settings.baseUrl,
+      settings.apiKey,
+      settings.model,
+      settings.temperature,
+      settings.maxTokens,
+      settings.timeout,
+      settings.thinking,
+      settings.visionModel,
+      settings.visionBaseUrl,
+      settings.visionApiKey,
+      settings.subject,
+      settings.minConfidence,
+      settings.guessWhenUnsure,
+    ]);
     if (!cached || key !== cachedKey) {
       const config = toAiConfig(settings);
       cached = answererFactory ? answererFactory(config) : new AiAnswerer({ config, bank: makeMemoryBank() });
@@ -372,13 +462,25 @@ export function createServer({ settingsProvider = readSettings, settingsWriter =
 
       if (req.method === 'POST' && route === '/config') {
         const body = await readBody(req);
+        const thinking = ['auto', 'off', 'low', 'high', 'max'].includes(String(body.thinking))
+          ? String(body.thinking)
+          : undefined;
+        const mc = Number(body.minConfidence);
+        const guessWhenUnsure =
+          body.guessWhenUnsure === true || body.guessWhenUnsure === 'true';
         const next = settingsWriter({
           baseUrl: String(body.baseUrl || '').trim(),
           apiKey: String(body.apiKey || '').trim(),
           model: String(body.model || '').trim(),
           subject: String(body.subject || '').trim(),
           temperature: Number(body.temperature) || 0.2,
-          maxTokens: Number(body.maxTokens) || 1024,
+          maxTokens: Number(body.maxTokens) || 4096,
+          ...(thinking ? { thinking } : {}),
+          ...(Number.isFinite(mc) ? { minConfidence: Math.min(1, Math.max(0, mc)) } : {}),
+          guessWhenUnsure,
+          visionModel: String(body.visionModel || '').trim(),
+          visionBaseUrl: String(body.visionBaseUrl || '').trim(),
+          visionApiKey: String(body.visionApiKey || '').trim(),
         });
         cached = null;
         logger.log(`[${nowText()}] 配置已更新：${next.model} @ ${next.baseUrl}`);
@@ -404,7 +506,7 @@ export function createServer({ settingsProvider = readSettings, settingsWriter =
       }
 
       if (req.method === 'POST' && route === '/answer') {
-        const body = await readBody(req);
+        const body = await readBody(req, MAX_ANSWER_BODY);
         const { answerer, settings } = getAnswerer();
         if (!settings.apiKey) {
           logger.log(`[${nowText()}] 拒绝作答：没有配置 API Key`);
@@ -424,8 +526,10 @@ export function createServer({ settingsProvider = readSettings, settingsWriter =
           sendJson(res, 200, {});
           return;
         }
+        const imgCount = Array.isArray(body.images) ? body.images.length : 0;
+        const conf = typeof result.confidence === 'number' ? ` conf=${result.confidence.toFixed(2)}` : '';
         logger.log(
-          `[${nowText()}] ✓ ${String(body.title || '').slice(0, 28)} → ${String(result.answer).slice(0, 40)} (${cost}ms)`
+          `[${nowText()}] ✓ ${String(body.suggestion_title || body.title || '').slice(0, 28)} → ${String(result.answer).slice(0, 40)}${imgCount ? ` (${imgCount}图)` : ''}${conf} (${cost}ms)`
         );
         sendJson(res, 200, { question: result.question, answer: result.answer });
         return;

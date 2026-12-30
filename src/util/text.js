@@ -175,13 +175,28 @@ export function similarity(a, b) {
   return Math.max(dice, lev);
 }
 
-/** 题干指纹：用于本地缓存 / 题库查询去重 */
-export function questionFingerprint(stem, options = []) {
-  const base = [normalizeText(cleanStem(stem)), ...(options || []).map((o) => normalizeText(stripOptionLabel(o)))].join('|');
+/** 32 位 FNV 字符串散列（用于指纹，不用于安全用途） */
+export function hashString(input) {
+  const s = String(input ?? '');
   let h = 2166136261;
-  for (let i = 0; i < base.length; i++) {
-    h ^= base.charCodeAt(i);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
   return (h >>> 0).toString(36);
+}
+
+/**
+ * 题干指纹：用于本地缓存 / 题库查询去重。
+ * extras 可以是题型、图片 data URL 等，会先散列再参与指纹；
+ * 这样同题干同选项但题型不同、或图片内容不同的题不会共用缓存。
+ */
+export function questionFingerprint(stem, options = [], extras = []) {
+  const extraKeys = (Array.isArray(extras) ? extras : [extras]).filter(Boolean).map((e) => hashString(e));
+  const base = [
+    normalizeText(cleanStem(stem)),
+    ...(options || []).map((o) => normalizeText(stripOptionLabel(o))),
+    ...extraKeys,
+  ].join('|');
+  return hashString(base);
 }

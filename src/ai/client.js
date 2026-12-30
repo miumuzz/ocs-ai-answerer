@@ -19,6 +19,35 @@ export class ApiError extends Error {
 
 const RETRYABLE_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 
+/**
+ * DeepSeek 当前两个模型（deepseek-flash / deepseek-v4-pro）默认开启思考模式。
+ * 这里按配置把 thinking / reasoning_effort 写进请求体；其它服务商不传，避免 400。
+ * auto = 完全跟随模型默认。
+ */
+function applyThinking(body, api, url, thinkingOverride) {
+  const mode = String(thinkingOverride != null ? thinkingOverride : api.thinking || 'auto').toLowerCase();
+  let hostname = '';
+  try {
+    hostname = new URL(url).hostname.toLowerCase();
+  } catch {
+    return;
+  }
+  if (hostname !== 'deepseek.com' && !hostname.endsWith('.deepseek.com')) return;
+  if (mode === 'off' || mode === 'disabled' || mode === 'none') {
+    body.thinking = { type: 'disabled' };
+    return;
+  }
+  if (mode === 'low' || mode === 'high' || mode === 'max') {
+    body.thinking = { type: 'enabled' };
+    body.reasoning_effort = mode;
+    return;
+  }
+  if (mode === 'enabled' || mode === 'on') {
+    body.thinking = { type: 'enabled' };
+  }
+  // auto: 不传参数，deepseek-flash 默认开启思考（effort 默认 high）
+}
+
 function friendlyStatus(status, detail) {
   if (status === 401 || status === 403) return `鉴权失败（${status}）：API Key 不对、没权限或已过期`;
   if (status === 404) return `接口不存在（404）：检查「接口地址」和「模型名」，或用「测试连接」确认`;
@@ -58,7 +87,7 @@ export class AIClient {
    * @param {{signal?:AbortSignal, retry?:number, maxTokens?:number, temperature?:number, jsonMode?:boolean}} opts
    * @returns {Promise<{content:string, usage:object, model:string, latency:number}>}
    */
-  async chat(messages, { signal, retry = null, maxTokens = null, temperature = null, jsonMode = null } = {}) {
+  async chat(messages, { signal, retry = null, maxTokens = null, temperature = null, jsonMode = null, thinking = null } = {}) {
     const url = resolveChatUrl(this.api.baseUrl);
     if (!url) throw new ApiError('接口地址为空：请先在面板「设置」里填写');
 
@@ -69,6 +98,7 @@ export class AIClient {
       max_tokens: maxTokens == null ? this.api.maxTokens : maxTokens,
       stream: false,
     };
+    applyThinking(body, this.api, url, thinking);
     let useJsonMode = jsonMode == null ? !!this.api.jsonMode : !!jsonMode;
     if (useJsonMode) body.response_format = { type: 'json_object' };
     let jsonModeDropped = false;
@@ -126,9 +156,31 @@ export class AIClient {
           throw new ApiError(`模型返回错误：${data.error.message || JSON.stringify(data.error)}`, { detail: res.text });
         }
         const choice = data.choices && data.choices[0];
-        const content = choice && choice.message ? choice.message.content : '';
-        if (!content) throw new ApiError('模型返回了空内容', { detail: res.text });
-        return { content, usage: data.usage || {}, model: data.model || this.api.model, latency };
+        const message = choice && choice.message ? choice.message : {};
+        const content = message.content ?? '';
+        const finishReason = choice && choice.finish_reason;
+        if (!content) {
+          const hint =
+            finishReason === 'length'
+              ? `：输出被 max_tokens 截断，请调大 max_tokens（当前 ${body.max_tokens}）`
+              : '';
+          throw new ApiError(`模型返回了空内容（finish_reason=${finishReason || 'unknown'}）${hint}`, {
+            detail: res.text,
+          });
+        }
+        if (finishReason === 'length') {
+          throw new ApiError(
+            `模型输出被截断（finish_reason=length）：请调大 max_tokens（当前 ${body.max_tokens}）`,
+            { detail: res.text }
+          );
+        }
+        return {
+          content,
+          usage: data.usage || {},
+          model: data.model || this.api.model,
+          latency,
+          finishReason,
+        };
       } catch (err) {
         if (err instanceof ApiError && !err.retryable) throw err;
         if (err && (err.name === 'AbortError' || err.message === '请求被取消')) throw err;
@@ -153,7 +205,7 @@ export class AIClient {
       ],
       // 这里刻意关掉 JSON 模式：部分服务商（如 DeepSeek）要求 JSON 模式的提示词里
       // 必须出现 "json" 字样，否则直接 400，会让「测试连接」误报失败。
-      { retry: 0, maxTokens: 16, temperature: 0, jsonMode: false }
+      { retry: 0, maxTokens: 32, temperature: 0, jsonMode: false, thinking: 'off' }
     );
     return { latency: Date.now() - startedAt, model: res.model, reply: truncate(res.content, 60) };
   }

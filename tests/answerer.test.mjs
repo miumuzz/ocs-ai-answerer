@@ -6,6 +6,7 @@ import {
   AiAnswerer,
   countBlanks,
   normalizeType,
+  parseOcsImages,
   splitOcsOptions,
   toOcsAnswer,
 } from '../src/answerer.js';
@@ -142,6 +143,89 @@ test('AiAnswerer：缓存命中直接返回，不再调用 AI', async () => {
   assert.equal(res.answer, 'B. 北京');
   assert.equal(res.source, '缓存');
   assert.equal(calls, 0);
+});
+
+test('parseOcsImages：数组 / JSON 字符串 / 纯 base64 / 占位符都能处理', () => {
+  const data = 'data:image/png;base64,' + 'A'.repeat(80);
+  assert.deepEqual(parseOcsImages([data]), [data]);
+  assert.deepEqual(parseOcsImages(JSON.stringify([data])), [data]);
+  assert.deepEqual(parseOcsImages('${images}'), []);
+  assert.deepEqual(parseOcsImages(undefined), []);
+  assert.deepEqual(parseOcsImages([]), []);
+  const raw = 'A'.repeat(100);
+  assert.equal(parseOcsImages(raw)[0].startsWith('data:image/png;base64,'), true);
+});
+
+test('AiAnswerer：图片题走多模态消息并返回答案', async () => {
+  const seen = [];
+  const ai = {
+    chat: async (messages) => {
+      seen.push(messages);
+      return { content: '{"answer":"B","confidence":0.9}' };
+    },
+  };
+  const answerer = new AiAnswerer({ config: makeConfig(), ai, bank: fakeBank() });
+  const image = 'data:image/png;base64,' + 'A'.repeat(80);
+  const res = await answerer.answer({
+    title: '看图回答 图片1',
+    options: OCS_OPTIONS,
+    type: 'single',
+    images: [image],
+  });
+  assert.equal(res.answer, 'B. 北京');
+  assert.ok(Array.isArray(seen[0][1].content));
+  const imageBlock = seen[0][1].content.find((b) => b.type === 'image_url');
+  assert.equal(imageBlock.image_url.url, image);
+});
+
+test('AiAnswerer：suggestion_title/suggestion_options 优先，选项前缀不重复', async () => {
+  let promptText = '';
+  const ai = {
+    chat: async (messages) => {
+      promptText = messages[1].content;
+      return { content: '{"answer":"B","confidence":0.9}' };
+    },
+  };
+  const answerer = new AiAnswerer({ config: makeConfig(), ai, bank: fakeBank() });
+  const res = await answerer.answer({
+    title: '原始题干',
+    options: OCS_OPTIONS,
+    type: 'single',
+    suggestion_title: '原始题干 图片1',
+    suggestion_options: OCS_OPTIONS,
+  });
+  assert.equal(res.question, '原始题干 图片1');
+  assert.equal(/A\. A\. 上海/.test(promptText), false);
+});
+
+test('AiAnswerer：置信度低于阈值且不允许猜测时不提交', async () => {
+  const ai = { chat: async () => ({ content: '{"answer":"B","confidence":0.1}' }) };
+  const answerer = new AiAnswerer({
+    config: makeConfig({ answer: { confidence: 0.35, guessWhenUnsure: false } }),
+    ai,
+    bank: fakeBank(),
+  });
+  const res = await answerer.answer({ title: '中国的首都是哪座城市？', options: OCS_OPTIONS, type: 'single' });
+  assert.equal(res.answer, undefined);
+  assert.match(res.error, /置信度/);
+});
+
+test('AiAnswerer：低置信度答案（低于缓存下限）不写缓存', async () => {
+  let puts = 0;
+  const ai = { chat: async () => ({ content: '{"answer":"B","confidence":0.5}' }) };
+  const bank = fakeBank({
+    put: () => {
+      puts++;
+    },
+  });
+  const answerer = new AiAnswerer({
+    config: makeConfig({ bank: { cache: true }, answer: { confidence: 0.35, guessWhenUnsure: true } }),
+    ai,
+    bank,
+  });
+  const res = await answerer.answer({ title: '中国的首都是哪座城市？', options: OCS_OPTIONS, type: 'single' });
+  assert.equal(res.answer, 'B. 北京');
+  assert.equal(puts, 0);
 });
 
 function fakeBank(overrides = {}) {

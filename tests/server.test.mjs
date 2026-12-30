@@ -171,6 +171,53 @@ test('server：/health 与 /wrapper.json 可用，且 url 端口随请求变化'
   }
 });
 
+test('server：/answer 接受含大图（>1MB）的请求体', async () => {
+  const { server, calls } = setup();
+  const base = await start(server);
+  try {
+    const big = 'data:image/png;base64,' + 'A'.repeat(1_200_000);
+    const res = await fetch(base + '/answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '看图题', options: 'A. 1\nB. 2', type: 'single', images: [big] }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].images.length, 1);
+  } finally {
+    server.close();
+  }
+});
+
+test('server：/config 保存思考/识图/置信度设置', async () => {
+  const { server, saved } = setup();
+  const base = await start(server);
+  try {
+    const res = await fetch(base + '/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: 'sk-new',
+        model: 'deepseek-flash',
+        thinking: 'high',
+        visionModel: 'deepseek-flash',
+        visionBaseUrl: '',
+        visionApiKey: '',
+        minConfidence: 0.5,
+        guessWhenUnsure: false,
+      }),
+    });
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal(saved[0].thinking, 'high');
+    assert.equal(saved[0].visionModel, 'deepseek-flash');
+    assert.equal(saved[0].minConfidence, 0.5);
+    assert.equal(saved[0].guessWhenUnsure, false);
+  } finally {
+    server.close();
+  }
+});
+
 test('server：坏 JSON 不会把服务打挂', async () => {
   const { server } = setup();
   const base = await start(server);

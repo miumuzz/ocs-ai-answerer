@@ -1,10 +1,12 @@
 /**
  * AI 题库的「答题内核」。
  *
- * OCS 发来的是一段 {title, options, type}：
+ * OCS 发来的是一段 {title, options, type, images, suggestion_title, suggestion_options}：
  *   title   —— 题干（超星可能带题号/分值，OCS 已做过清洗）
  *   options —— 选项，用换行拼接（没有选项时为空字符串，比如填空题）
  *   type    —— OCS 判定的题型：single / multiple / judgement / completion / line / fill / reader / unknown
+ *   images  —— 图片题优化开启时 OCS 传来的 base64 data URL 数组（顺序对应 图片1、图片2…）
+ *   suggestion_* —— 把图片 URL 换成「图片N」占位符后的题干/选项（OCS 5.x）
  *
  * 我们要回的是「能直接命中 OCS 选项的答案」：
  *   选择题 → 原样返回选项文本（不是字母！OCS 的匹配器按选项文本比对最稳）
@@ -19,6 +21,7 @@ import { buildMessages, buildRepairMessages } from './ai/prompt.js';
 import { parseModelOutput } from './ai/parse.js';
 import { matchChoice } from './match.js';
 import { AnswerBank } from './bank.js';
+import { mergeDeep } from './config.js';
 import { parseJudgement, questionFingerprint, splitFillAnswer } from './util/text.js';
 import { truncate } from './util/misc.js';
 import { ANSWER_SEPARATOR } from './constants.js';
@@ -33,6 +36,11 @@ const TYPE_MAP = {
 
 const UNSUPPORTED = new Set(['line', 'fill', 'reader']);
 
+/** 单题最多带几张图（OCS 可能把题干和每个选项的图都传上来） */
+export const MAX_IMAGES = 8;
+/** 单张图片 data URL 的长度上限（约 6MB 二进制），超过就丢弃，避免请求体过大 */
+const MAX_IMAGE_CHARS = 8 * 1024 * 1024;
+
 /** 把 OCS 的 options 字符串（换行拼接）拆成数组 */
 export function splitOcsOptions(options) {
   if (Array.isArray(options)) return options.map((o) => String(o ?? '').trim()).filter(Boolean);
@@ -40,6 +48,60 @@ export function splitOcsOptions(options) {
     .split(/\r?\n/)
     .map((o) => o.trim())
     .filter(Boolean);
+}
+
+/**
+ * 解析 OCS 传过来的 images。
+ * 兼容：数组 / JSON 字符串数组 / 单个 data URL；也接受纯 base64（自动补 data:image/png 前缀）。
+ */
+export function parseOcsImages(raw) {
+  let value = raw;
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!s || s === 'undefined' || s === 'null' || /^\$\{[^}]+\}$/.test(s)) return [];
+    if (s.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(s);
+        value = Array.isArray(parsed) ? parsed : [];
+      } catch {
+        value = [];
+      }
+    } else {
+      value = [s];
+    }
+  }
+  if (!Array.isArray(value)) return [];
+
+  const out = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    let s = item.trim();
+    if (!s) continue;
+    if (s.startsWith('data:image/')) {
+      /* data URL，直接用 */
+    } else if (/^https?:\/\//i.test(s)) {
+      /* 外链图片，交给模型下载 */
+    } else if (/^[A-Za-z0-9+/=\s]+$/.test(s) && s.length > 64) {
+      s = 'data:image/png;base64,' + s.replace(/\s+/g, '');
+    } else {
+      continue;
+    }
+    if (s.length > MAX_IMAGE_CHARS) continue;
+    out.push(s);
+    if (out.length >= MAX_IMAGES) break;
+  }
+  return out;
+}
+
+/** OCS 没提供 / 提供了未解析的占位符时回退到默认文本 */
+function pickText(...values) {
+  for (const v of values) {
+    if (typeof v !== 'string') continue;
+    const s = v.trim();
+    if (!s || s === 'undefined' || s === 'null' || /^\$\{[^}]+\}$/.test(s)) continue;
+    return s;
+  }
+  return '';
 }
 
 /** 数一数题干里有几个空 */
@@ -100,27 +162,44 @@ export class AiAnswerer {
     this.config = config;
     this.log = log;
     this.ai = ai || new AIClient(config, log);
+    this.visionAi = this.ai;
+    const v = config.vision || {};
+    const api = config.api || {};
+    const vBase = String(v.baseUrl || api.baseUrl || '').trim();
+    const vKey = String(v.apiKey || api.apiKey || '').trim();
+    const vModel = String(v.model || api.model || '').trim();
+    const sameAsMain =
+      vBase === String(api.baseUrl || '').trim() &&
+      vKey === String(api.apiKey || '').trim() &&
+      vModel === String(api.model || '').trim();
+    // 没注入假 ai、且识图配置与主配置不同时，单独建一个客户端
+    if (!ai && !sameAsMain && vModel) {
+      this.visionAi = new AIClient(mergeDeep(config, { api: { baseUrl: vBase, apiKey: vKey, model: vModel } }), log);
+    }
     this.bank = bank || new AnswerBank(config, log);
     this.stats = { asked: 0, cache: 0, failed: 0, ok: 0 };
   }
 
   /**
-   * @param {{title?:string, options?:string, type?:string}} payload
+   * @param {{title?:string, options?:string, type?:string, images?:string[]|string,
+   *          suggestion_title?:string, suggestion_options?:string}} payload
    * @returns {Promise<{question:string, answer?:string, error?:string, source?:string}>}
    */
   async answer(payload) {
-    const title = String(payload && payload.title ? payload.title : '').trim();
-    const options = splitOcsOptions(payload && payload.options);
-    const type = normalizeType(payload && payload.type, options);
+    const p = payload || {};
+    const title = pickText(p.suggestion_title, p.title).trim();
+    const options = splitOcsOptions(pickText(p.suggestion_options) || p.options);
+    const images = parseOcsImages(p.images);
+    const type = normalizeType(p.type, options);
     const question = title;
 
     if (!title) return { question, error: '题干为空' };
     if (type === 'unsupported') {
       this.stats.failed++;
-      return { question, error: `暂不支持的题型：${(payload && payload.type) || 'unknown'}` };
+      return { question, error: `暂不支持的题型：${p.type || 'unknown'}` };
     }
 
-    const fingerprint = questionFingerprint(title, options);
+    const fingerprint = questionFingerprint(title, options, [type, ...images]);
     if (this.config.bank.cache) {
       const cached = this.bank.get(fingerprint);
       if (cached && cached.answer) {
@@ -134,30 +213,54 @@ export class AiAnswerer {
       stem: title,
       options: options.map((text, i) => ({ label: String.fromCharCode(65 + i), text })),
       blanks: type === 'completion' ? countBlanks(title) : 0,
+      images,
     };
 
     const messages = buildMessages(promptQuestion, { subject: this.config.subject || '' });
+    const client = images.length ? this.visionAi : this.ai;
     let parsed = null;
+    let res = null;
     try {
-      const res = await this.ai.chat(messages, { maxTokens: Math.max(256, Number(this.config.api.maxTokens) || 1024) });
+      res = await client.chat(messages, {
+        maxTokens: Math.max(256, Number(this.config.api.maxTokens) || 4096),
+      });
       this.stats.asked++;
       parsed = parseModelOutput(res.content, type);
 
       if (!parsed.ok) {
-        const repaired = await this.ai.chat(buildRepairMessages(messages, res.content, parsed.error || 'JSON 不合法'), {
-          maxTokens: 256,
+        const repaired = await client.chat(buildRepairMessages(messages, res.content, parsed.error || 'JSON 不合法'), {
+          maxTokens: 512,
         });
         this.stats.asked++;
         parsed = parseModelOutput(repaired.content, type);
       }
     } catch (err) {
       this.stats.failed++;
-      return { question, error: (err && err.message ? err.message : String(err)).slice(0, 160) };
+      const detail = [err && err.message, err && err.detail].filter(Boolean).join(' ');
+      if (images.length && /image|vision|multimodal|visual|图片|图像|多模态/i.test(detail)) {
+        this.log('warn', `题目含 ${images.length} 张图片，但当前模型不支持识图，请检查「识图模型」设置`);
+        return { question, error: '题目含图片，当前模型不支持识图（请配置识图模型）' };
+      }
+      return { question, error: detail.slice(0, 200) || '调用大模型失败' };
     }
 
     if (!parsed || !parsed.ok) {
       this.stats.failed++;
       return { question, error: '模型没有返回可解析的答案' };
+    }
+
+    // 置信度门槛：默认「没把握就不提交」，留给其它题库 / 人工，避免把猜测当答案提交
+    const minConfidence = Number(this.config.answer && this.config.answer.confidence);
+    const guessWhenUnsure = this.config.answer ? this.config.answer.guessWhenUnsure !== false : true;
+    if (
+      !guessWhenUnsure &&
+      typeof parsed.confidence === 'number' &&
+      Number.isFinite(minConfidence) &&
+      parsed.confidence < minConfidence
+    ) {
+      this.stats.failed++;
+      this.log('warn', `置信度 ${parsed.confidence.toFixed(2)} 低于阈值 ${minConfidence}，本题不作答`);
+      return { question, error: `置信度 ${parsed.confidence.toFixed(2)} 低于阈值 ${minConfidence}，未作答` };
     }
 
     const converted = toOcsAnswer({ type, aiAnswer: parsed.answer, options });
@@ -168,10 +271,22 @@ export class AiAnswerer {
     }
 
     this.stats.ok++;
-    if (this.config.bank.cache) {
-      this.bank.put(fingerprint, { answer: converted.answer, type, stem: truncate(title, 120), source: 'AI' });
+    // 低置信度答案不进缓存，避免同一道题反复返回同一个错误答案
+    const cacheFloor = Math.max(0.6, Number.isFinite(minConfidence) ? minConfidence : 0);
+    const cacheable = typeof parsed.confidence === 'number' && parsed.confidence >= cacheFloor;
+    if (this.config.bank.cache && cacheable) {
+      this.bank.put(fingerprint, {
+        answer: converted.answer,
+        type,
+        stem: truncate(title, 120),
+        confidence: parsed.confidence,
+        images: images.length,
+        source: 'AI',
+      });
     }
-    this.log('ok', `[${type}] ${truncate(title, 30)} → ${truncate(converted.answer, 40)}`);
+    const confText = typeof parsed.confidence === 'number' ? ` conf=${parsed.confidence.toFixed(2)}` : '';
+    const imgText = images.length ? ` ${images.length}图` : '';
+    this.log('ok', `[${type}${imgText}${confText}] ${truncate(title, 30)} → ${truncate(converted.answer, 40)}`);
     return { question, answer: converted.answer, source: 'AI', confidence: parsed.confidence };
   }
 }

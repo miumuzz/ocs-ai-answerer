@@ -30,6 +30,26 @@ export function answersToText(answerRaw) {
 }
 
 /**
+ * 只有「整段都是选项字母」时才按字母理解。
+ * 否则像 "C. ABC" 这种选项原文会被误当成 A/B/C 三个字母，单选题会选错。
+ */
+function pureLetterAnswer(answerRaw) {
+  if (Array.isArray(answerRaw)) {
+    if (answerRaw.length && answerRaw.every((x) => typeof x === 'string' && /^[A-Za-z]$/.test(x.trim()))) {
+      return answerRaw.map((x) => x.trim().toUpperCase());
+    }
+    return null;
+  }
+  if (typeof answerRaw !== 'string') return null;
+  const s = answerRaw.trim().toUpperCase();
+  if (!s) return null;
+  if (/^[A-Z](?:[\s,，、;；/|#.。·-]*[A-Z])*$/.test(s)) {
+    return [...new Set(s.match(/[A-Z]/g) || [])];
+  }
+  return null;
+}
+
+/**
  * 选择题匹配
  * @param {any} answerRaw
  * @param {Array<string|{label?:string,text:string}>} options
@@ -39,27 +59,29 @@ export function matchChoice(answerRaw, options, { type = 'single', threshold = 0
   const opts = normalizeOptions(options);
   if (!opts.length) return { indexes: [], letters: [], score: 0, method: 'none', ok: false };
 
-  // 1) 字母对位
-  const letters = Array.isArray(answerRaw) && answerRaw.every((x) => typeof x === 'string' && /^[A-Za-z]$/.test(x.trim()))
-    ? answerRaw.map((x) => x.trim().toUpperCase())
-    : extractLetters(answerRaw);
-
-  if (letters.length) {
+  const pickByLetters = (letters) => {
     const indexes = [];
     for (const letter of letters) {
       const idx = letterToIndex(letter, opts);
       if (idx !== -1 && !indexes.includes(idx)) indexes.push(idx);
     }
-    if (indexes.length) {
-      const picked = type === 'multiple' ? indexes : [indexes[0]];
-      return {
-        indexes: picked,
-        letters: picked.map((i) => opts[i].label),
-        score: 1,
-        method: 'letter',
-        ok: true,
-      };
-    }
+    if (!indexes.length) return null;
+    const picked = type === 'multiple' ? indexes : [indexes[0]];
+    return {
+      indexes: picked,
+      letters: picked.map((i) => opts[i].label),
+      score: 1,
+      method: 'letter',
+      ok: true,
+    };
+  };
+
+  // 1) 纯字母答案 → 按字母对位。
+  // 单选题出现多个字母（如 "ABC"）时先按文本找（可能是选项原文），找不到再兜底。
+  const letters = pureLetterAnswer(answerRaw);
+  if (letters && letters.length && (type === 'multiple' || letters.length === 1)) {
+    const r = pickByLetters(letters);
+    if (r) return r;
   }
 
   // 2) 文本相似度（多选题的答案常是「甲、丙」这种合写，先拆开再逐个比对）
@@ -67,36 +89,65 @@ export function matchChoice(answerRaw, options, { type = 'single', threshold = 0
     .flatMap((t) => String(t).split(/[、,，;；/|+\n]+/))
     .map((t) => stripOptionLabel(t))
     .filter(Boolean);
-  if (!answerTexts.length) return { indexes: [], letters: [], score: 0, method: 'none', ok: false };
 
-  const scored = opts.map((opt) => {
-    const optText = stripOptionLabel(opt.text);
-    let best = 0;
-    for (const t of answerTexts) best = Math.max(best, similarity(t, optText));
-    return { index: opt.index, label: opt.label, score: best };
-  });
-  scored.sort((a, b) => b.score - a.score);
+  let best = { indexes: [], letters: [], score: 0, method: 'none', ok: false };
+  if (answerTexts.length) {
+    const scored = opts.map((opt) => {
+      const optText = stripOptionLabel(opt.text);
+      let top = 0;
+      for (const t of answerTexts) top = Math.max(top, similarity(t, optText));
+      return { index: opt.index, label: opt.label, score: top };
+    });
+    scored.sort((a, b) => b.score - a.score);
 
-  if (type === 'multiple') {
-    const hit = scored.filter((s) => s.score >= threshold);
-    const picked = (hit.length ? hit : [scored[0]]).map((s) => s.index).sort((a, b) => a - b);
-    return {
-      indexes: picked,
-      letters: picked.map((i) => opts[i].label),
-      score: hit.length ? hit[hit.length - 1].score : scored[0].score,
-      method: 'text',
-      ok: hit.length > 0,
-    };
+    if (type === 'multiple') {
+      const hit = scored.filter((s) => s.score >= threshold);
+      if (hit.length) {
+        const picked = hit.map((s) => s.index).sort((a, b) => a - b);
+        return {
+          indexes: picked,
+          letters: picked.map((i) => opts[i].label),
+          score: hit[hit.length - 1].score,
+          method: 'text',
+          ok: true,
+        };
+      }
+      best = {
+        indexes: [scored[0].index],
+        letters: [scored[0].label],
+        score: scored[0].score,
+        method: 'text',
+        ok: false,
+      };
+    } else {
+      const top = scored[0];
+      if (top.score >= threshold) {
+        return {
+          indexes: [top.index],
+          letters: [top.label],
+          score: top.score,
+          method: 'text',
+          ok: true,
+        };
+      }
+      best = {
+        indexes: [top.index],
+        letters: [top.label],
+        score: top.score,
+        method: 'text',
+        ok: false,
+      };
+    }
   }
 
-  const top = scored[0];
-  return {
-    indexes: [top.index],
-    letters: [top.label],
-    score: top.score,
-    method: 'text',
-    ok: top.score >= threshold,
-  };
+  // 3) 兜底：从文本里提取字母（如「选 A」「答案是 A、C」）
+  const fallbackLetters = extractLetters(answerRaw);
+  if (fallbackLetters.length) {
+    const r = pickByLetters(fallbackLetters);
+    if (r) return r;
+  }
+
+  return best;
 }
 
 /** 判断题：优先认选项文本，其次按「对在前、错在后」的位置兜底 */

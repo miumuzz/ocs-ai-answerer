@@ -75,3 +75,11 @@ test('questionFingerprint：同题同指纹，换选项换指纹', () => {
   assert.equal(a, b);
   assert.notEqual(a, c);
 });
+
+test('questionFingerprint：题型或图片不同，指纹不同', () => {
+  const a = questionFingerprint('题干', ['A. 甲'], ['single']);
+  const b = questionFingerprint('题干', ['A. 甲'], ['multiple']);
+  const c = questionFingerprint('题干', ['A. 甲'], ['single', 'data:image/png;base64,AAA']);
+  assert.notEqual(a, b);
+  assert.notEqual(a, c);
+});

@@ -12,7 +12,7 @@ OCS ──POST http://127.0.0.1:8787/answer──▶ 本地服务 ──▶ 大�
 - **零依赖**：只用 Node 内置模块，不用 `npm install`
 - **零配置服务器**：双击 `start.bat` 就有配置页，填 API 即可
 - **不碰浏览器**：不注入脚本、不改 `fetch`、不需要 `@connect`，不存在 `Failed to fetch`
-- **支持**：单选、多选、判断、填空（含多空）；连线/完形/阅读理解会返回「未搜到」，交给 OCS 其它题库或人工
+- **支持**：单选、多选、判断、填空（含多空）、**图片题**（需 OCS 5.x 开启「图片题优化」并配置支持看图的模型）；连线/完形/阅读理解会返回「未搜到」，交给 OCS 其它题库或人工
 
 > 只支持 OCS 的题库接口，不修改 OCS 本体。OCS 负责刷课、点选项、翻页、提交，这个服务只负责出答案。
 
@@ -56,7 +56,7 @@ node server/ocs-ai-server.mjs
 
 | 服务商 | 地址（base URL） | 模型示例 |
 | --- | --- | --- |
-| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` |
+| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-flash`（支持看图、默认开启思考） |
 | 智谱 | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-flash` |
 | 通义 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` |
 | Kimi | `https://api.moonshot.cn/v1` | `moonshot-v1-8k` |
@@ -81,7 +81,14 @@ OCS 面板 → **通用 → 全局设置 → 题库配置** → 粘贴 → 保�
     "type": "fetch",
     "responseType": "json",
     "headers": { "Content-Type": "application/json" },
-    "data": { "title": "${title}", "options": "${options}", "type": "${type}" },
+    "data": {
+      "title": "${title}",
+      "options": "${options}",
+      "type": "${type}",
+      "suggestion_title": "${suggestion_title}",
+      "suggestion_options": "${suggestion_options}",
+      "images": { "handler": "return (env) => env.images" }
+    },
     "handler": "return (res) => (res && res.answer ? [res.question, res.answer] : undefined)"
   }
 ]
@@ -89,6 +96,8 @@ OCS 面板 → **通用 → 全局设置 → 题库配置** → 粘贴 → 保�
 
 - OCS 弹「域名不在白名单」的警告：**点确定忽略**。那条检查只针对 `GM_xmlhttpRequest`，本地服务走的是普通 fetch。
 - 改端口后，JSON 里的 `url` 也要跟着改。
+- **图片题**：`suggestion_title` / `suggestion_options` 是 OCS 把图片 URL 换成「图片1、图片2…」后的题干与选项；`images` 必须用 `handler` 原样取 `env.images`，不能写成 `"${images}"`（占位符是字符串替换，会把 base64 数组用逗号拼在一起，破坏 data URL）。在 OCS → 通用 → 全局设置 → 高级设置里确认「**图片题优化**」已勾选（OCS 5.x 才有）。
+- 升级过本服务后，请重新点一次「复制 OCS 题库配置」并覆盖旧配置——旧配置没有 `images` 字段，图片题仍然看不到。
 
 ### 5. 开始
 
@@ -104,10 +113,22 @@ OCS 面板 → **通用 → 全局设置 → 题库配置** → 粘贴 → 保�
 
 ## 工作原理
 
-1. OCS 把当前题拼成 `{ title, options, type }`，POST 到 `http://127.0.0.1:8787/answer`
-2. 服务用内置提示词请求你的模型，要求只返回 JSON：`{"answer":"B","confidence":0.9}`
-3. 解析 JSON（带容错：代码块、尾逗号、中文引号、散文兜底），把答案对齐到 OCS 发来的选项文本
-4. 返回 `{ question, answer }`，由 OCS 自己点选项 / 填框 / 翻页
+1. OCS 把当前题拼成 `{ title, options, type, images, suggestion_title, suggestion_options }`，POST 到 `http://127.0.0.1:8787/answer`
+2. 服务用内置提示词请求你的模型：先写 `analysis`（关键推理）再给 `answer`、`confidence`，只返回 JSON
+3. 题目带图片时，图片按 `图片1…图片N` 的顺序作为 OpenAI 兼容的 `image_url` 内容块发给支持视觉的模型
+4. 解析 JSON（带容错：代码块、尾逗号、中文引号、散文兜底），把答案对齐到 OCS 发来的选项文本
+5. 置信度低于阈值且未允许「猜测也提交」时返回 `{}`（OCS 视为未搜到），不把猜测当答案提交；低置信度答案不写缓存
+6. 返回 `{ question, answer }`，由 OCS 自己点选项 / 填框 / 翻页
+
+### 为什么之前正确率低
+- **模型名**：DeepSeek 的 `deepseek-chat` 已退役，实测它被路由到 `deepseek-flash` 的**非思考模式**（reasoning_tokens=0）；现在应填 `deepseek-flash`，默认开启思考，专业题正确率明显更高（`deepseek-v4-pro` 是纯文本备选，不支持看图）。
+- **max_tokens 太小**：思考模式下思维链也计入 `max_tokens`，1024 可能把 JSON 截断或挤成空内容；默认已提到 4096，超时从 25s 提到 45s。
+- **看不到图片 / 公式**：旧题库配置没有请求 `images`，提示词还写着「你无法查看图片」；题干里的图片 URL 对模型只是噪声，专业题（公式、图表、电路、代码截图）只能靠猜。
+- **提示词逼着猜**：旧提示词要求「即使信息不足也必须作答」且 reason 只有 40 字，没有任何推理步骤；现在要求先分析再作答、多选逐项核对，并允许低置信度不提交。
+- **选项前缀重复**：OCS 传的选项本身带 `A. `，旧提示词又加了一次变成 `A. A. xxx`。
+- **错误答案被缓存**：旧逻辑不管置信度都写缓存；现在低于 0.6 不缓存，且指纹包含题型和图片。
+
+> 提示词只是其中一环；模型名/思考模式、图片、max_tokens 和置信度门槛都要一起到位。
 
 答案格式（关键）：
 
@@ -130,7 +151,7 @@ OCS 面板 → **通用 → 全局设置 → 题库配置** → 粘贴 → 保�
 | GET | `/` | 配置页（填 API、测试、复制题库配置） |
 | POST | `/config` | 保存 `{baseUrl, apiKey, model, subject, temperature, maxTokens}` |
 | POST | `/test` | 用当前配置发一次最小请求，验证 Key/地址/模型 |
-| POST | `/answer` | OCS 题库接口：`{title, options, type}` → `{question, answer}` |
+| POST | `/answer` | OCS 题库接口：`{title, options, type, images?, suggestion_title?, suggestion_options?}` → `{question, answer}` |
 | GET | `/health` | `{ok, configured, model, baseUrl}` |
 | GET | `/wrapper.json` | 当前端口对应的 OCS 题库配置 |
 
@@ -153,20 +174,22 @@ OCS 面板 → **通用 → 全局设置 → 题库配置** → 粘贴 → 保�
 | 端口被占用 | 已经开着一个了；或 `start.bat --port=8788` 换端口（题库 url 同步改） |
 | 浏览器打不开 `127.0.0.1:8787` | 服务没起来，看黑窗口报错 |
 | OCS 报 `Failed to fetch` | 确认服务在跑（浏览器开 `/health`）；确认题库 `url` 是 `http://` 且端口一致 |
-| OCS 报题库请求超时 | 服务端单次 AI 25 秒、不重试；换更快模型或调小 `max_tokens`（`config.json` 里的 `timeout` 也可改） |
-| 大量「未作答」 | 看黑窗口 `✗` 行：`401` 是 Key/余额；`模型没有返回可解析的答案` 换更强模型；`匹配不到选项` 多半是选项被平台做成图片 |
-| 答案不准 | 填「科目」；换更强的模型；降低 `temperature` |
+| OCS 报题库请求超时 | 服务端单次 AI 默认 45 秒、不重试；思考模式较慢可把 `thinking` 设为 `low`，或换更快模型 / 调小 `max_tokens`（`config.json` 里的 `timeout` 也可改，但别超过 OCS 的等待时间） |
+| 大量「未作答」 | 看黑窗口 `✗` 行：`401` 是 Key/余额；`模型没有返回可解析的答案` 换更强模型或调大 `max_tokens`；`匹配不到选项` 多半是选项被平台做成图片 |
+| 答案不准（专业课） | 用设置页里的 `deepseek-flash` + 开启思考（默认）；填「科目」；题目含图片时检查「图片题优化」和识图模型；不要再用 `deepseek-chat` |
+| 图片题还是看不到 | 确认 OCS 是 5.x、已勾选「图片题优化」、题库配置已**重新复制**（含 `images` 字段）；DeepSeek 的识图模型必须填 `deepseek-flash`（`deepseek-v4-pro` 看不了图）；其它服务商把「识图模型」填成其视觉模型 |
+| 低置信度题被跳过 | 想让它照样提交，在设置页把「低于最低置信度时」改成「仍按最可能答案提交」，或把最低置信度调低 |
 
 ---
 
 ## 开发
 
 ```bash
-npm test          # 61 个测试，零依赖（node:test）
+npm test          # 81 个测试，零依赖（node:test）
 npm start         # 等同 node server/ocs-ai-server.mjs
 ```
 
-测试覆盖：文本归一化与相似度、答案↔选项匹配、模型输出容错解析、OpenAI 兼容客户端（含 401/JSON 模式降级）、本地服务全部路由与 CORS 预检、OCS 题库配置生成。
+测试覆盖：文本归一化与相似度、答案↔选项匹配、模型输出容错解析、OpenAI 兼容客户端（含 401/JSON 模式降级、思考参数、截断提示）、图片解析与多模态消息、提示词（选项去重/图片说明/先分析后作答）、本地服务全部路由与 CORS 预检、大请求体、OCS 题库配置生成。
 
 不想用 `start.bat` 的话，`node server/ocs-ai-server.mjs` 效果一样。
 
@@ -220,10 +243,10 @@ npm start         # 等同 node server/ocs-ai-server.mjs
 
 ## 已知限制
 
-- 图片题：纯文本模型看不到图，只能按选项文字猜
+- 图片题：需要 OCS 5.x 开启「图片题优化」，且模型支持看图（DeepSeek 用 `deepseek-flash`；`deepseek-v4-pro` 是纯文本）
 - 连线题 / 完形填空 / 阅读理解：不处理，返回「未搜到」
 - 超星字体加密题（题干显示为方块/私有区字符）：无法识别，建议手动
-- 服务是单进程内存缓存，重启后缓存清空
+- 服务是单进程内存缓存（只缓存置信度 ≥ 0.6 的答案），重启后缓存清空
 - 没有做 HTTPS / 鉴权，仅限本机使用
 
 ---

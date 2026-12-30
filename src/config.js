@@ -3,7 +3,7 @@
 import { readJson, writeJson, removeKey } from './store.js';
 
 export const PROVIDERS = {
-  deepseek: { label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  deepseek: { label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash' },
   openai: { label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
   moonshot: { label: 'Moonshot / Kimi', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
   zhipu: { label: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
@@ -25,8 +25,21 @@ export const DEFAULT_CONFIG = {
     maxTokens: 1024,
     timeout: 60000,
     jsonMode: true,
+    /**
+     * 思考强度：auto = 不传参数，跟随模型默认；off = 关闭；low/high/max = 开启并指定强度。
+     * 仅对 DeepSeek 官方接口生效（deepseek-flash / deepseek-v4-pro 默认开启思考）。
+     */
+    thinking: 'auto',
     /** 额外请求头，形如 {"X-Foo":"bar"}，部分中转站需要 */
     extraHeaders: '',
+  },
+  /**
+   * 识图（题目含图片时）。任一字段留空表示沿用主接口的同名字段。
+   */
+  vision: {
+    baseUrl: '',
+    apiKey: '',
+    model: '',
   },
   answer: {
     autoStart: false,
@@ -39,8 +52,8 @@ export const DEFAULT_CONFIG = {
     retry: 2,
     /** 低于该置信度视为「没把握」 */
     confidence: 0.35,
-    /** 没把握时仍然作答（false = 跳过，留给人工） */
-    guessWhenUnsure: true,
+    /** 没把握时仍然作答（false = 跳过，留给其它题库 / 人工；正确率优先） */
+    guessWhenUnsure: false,
     concurrency: 1,
     /** 单次运行最多答多少题，0 = 不限制 */
     maxAnswerPerRun: 0,

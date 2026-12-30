@@ -1,9 +1,15 @@
 {
   "baseUrl": "https://api.deepseek.com/v1",
   "apiKey": "sk-在这里填你的Key",
-  "model": "deepseek-chat",
+  "model": "deepseek-flash",
   "subject": "",
   "temperature": 0.2,
-  "maxTokens": 1024,
-  "timeout": 25000
+  "maxTokens": 4096,
+  "timeout": 45000,
+  "thinking": "auto",
+  "visionModel": "",
+  "visionBaseUrl": "",
+  "visionApiKey": "",
+  "minConfidence": 0.35,
+  "guessWhenUnsure": false
 }

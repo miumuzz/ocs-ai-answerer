@@ -39,6 +39,19 @@ test('matchChoice：多选题合写文本逐个匹配', () => {
   assert.deepEqual(r.indexes, [0, 2]);
 });
 
+test('matchChoice：单选题的多个字母答案先按文本找（可能是选项原文）', () => {
+  const r = matchChoice('ABC', ['甲', '乙', 'ABC'], { type: 'single' });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.indexes, [2]);
+  assert.equal(r.method, 'text');
+});
+
+test('matchChoice：多选 "ABC" 仍按字母', () => {
+  const r = matchChoice('ABC', ['甲', '乙', '丙', '丁'], { type: 'multiple' });
+  assert.deepEqual(r.indexes, [0, 1, 2]);
+  assert.equal(r.method, 'letter');
+});
+
 test('matchChoice：完全对不上时不 ok', () => {
   const r = matchChoice('秦始皇', opts);
   assert.equal(r.ok, false);
