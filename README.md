@@ -187,17 +187,18 @@ OCS 把**填空、简答、名词解释、论述、计算**全部按 `type: "com
 | 答案不准（专业课） | 用设置页里的 `deepseek-flash` + 开启思考（默认）；填「科目」；题目含图片时检查「图片题优化」和识图模型；不要再用 `deepseek-chat` |
 | 图片题还是看不到 | 确认 OCS 是 5.x、已勾选「图片题优化」、题库配置已**重新复制**（含 `images` 字段）；DeepSeek 的识图模型必须填 `deepseek-flash`（`deepseek-v4-pro` 看不了图）；其它服务商把「识图模型」填成其视觉模型 |
 | 低置信度题被跳过 | 想让它照样提交，在设置页把「低于最低置信度时」改成「仍按最可能答案提交」，或把最低置信度调低 |
+| 雨课堂「自动考试」里填空报「题目为空」、判断/主观题显示「答案和选项不匹配」 | 这是 OCS 5.8.0/5.12.1 雨课堂考试适配器的问题（发给题库的 `type=unknown` / 题干为空 / 主观题没有 resolver），不是题库格式问题。见 [docs/OCS雨课堂考试修复说明.md](docs/OCS雨课堂考试修复说明.md)，使用 `vendor/ocs-5.12.1-yuketang-exam-fix.user.js`（或运行 `node tools/patch-ocs-yuketang-exam.mjs` 重新生成） |
 
 ---
 
 ## 开发
 
 ```bash
-npm test          # 90 个测试，零依赖（node:test）
+npm test          # 93 个测试，零依赖（node:test）
 npm start         # 等同 node server/ocs-ai-server.mjs
 ```
 
-测试覆盖：文本归一化与相似度、答案↔选项匹配、模型输出容错解析、OpenAI 兼容客户端（含 401/JSON 模式降级、思考参数、截断提示与自动翻倍重试）、图片解析与多模态消息、提示词（选项去重/图片说明/先分析后作答/填空与简答区分）、填空与简答的 OCS 格式兼容（含 OCS completion 解析器复刻验证）、本地服务全部路由与 CORS 预检、大请求体、OCS 题库配置生成。
+测试覆盖：文本归一化与相似度、答案↔选项匹配、模型输出容错解析、OpenAI 兼容客户端（含 401/JSON 模式降级、思考参数、截断提示与自动翻倍重试）、图片解析与多模态消息、提示词（选项去重/图片说明/先分析后作答/填空与简答区分）、填空与简答的 OCS 格式兼容（含 OCS completion 解析器复刻验证）、题干题型兜底、OCS 雨课堂考试补丁的作用域与版本校验、本地服务全部路由与 CORS 预检、大请求体、OCS 题库配置生成。
 
 不想用 `start.bat` 的话，`node server/ocs-ai-server.mjs` 效果一样。
 
@@ -223,6 +224,12 @@ npm start         # 等同 node server/ocs-ai-server.mjs
 │   │   └── parse.js         JSON 容错解析
 │   ├── net/request.js       GM_xmlhttpRequest / fetch 封装
 │   └── util/{text,misc}.js  文本工具
+├── docs/
+│   ├── OCS题库指南.md              官方 AnswererWrapper 协议本地副本
+│   ├── OCS雨课堂考试修复说明.md     雨课堂考试报错根因 + 补丁用法
+│   └── 决策记录.md                  需求 / 方案 / 变更记录
+├── tools/patch-ocs-yuketang-exam.mjs  给官方 OCS 用户脚本打雨课堂考试补丁
+├── vendor/ocs-5.12.1-yuketang-exam-fix.user.js  已打补丁的 OCS 5.12.1（脚本猫/油猴导入）
 └── tests/                   node:test
 ```
 
@@ -233,6 +240,11 @@ npm start         # 等同 node server/ocs-ai-server.mjs
 - 想支持连线题：OCS 的 `line` 题型需要按 DOM 顺序给配对，可以在 `toOcsAnswer` 里加分支，返回 `A===B===C` 形式，并在 OCS 侧确认解析
 
 ---
+
+## OCS 题库指南与雨课堂补丁
+
+- 题库配置协议（AnswererWrapper / handler / 自定义字段解析 / 占位符 / 图片题参数）的本地副本：[docs/OCS题库指南.md](docs/OCS题库指南.md)，来源是官方文档 <https://docs.ocsjs.com/docs/other/api> 并对照 OCS 源码校对。
+- 雨课堂「自动考试」的填空/判断/主观题失败，经截图与 OCS 源码定位为 OCS 自身考试适配问题（`type=unknown`、题干为空、主观题无 resolver）。补丁脚本：[tools/patch-ocs-yuketang-exam.mjs](tools/patch-ocs-yuketang-exam.mjs)；已打好补丁的 OCS 5.12.1 用户脚本：[vendor/ocs-5.12.1-yuketang-exam-fix.user.js](vendor/ocs-5.12.1-yuketang-exam-fix.user.js)。安装/验证步骤见 [docs/OCS雨课堂考试修复说明.md](docs/OCS雨课堂考试修复说明.md)。
 
 ## 题库是什么？
 
@@ -252,6 +264,7 @@ npm start         # 等同 node server/ocs-ai-server.mjs
 ## 已知限制
 
 - 图片题：需要 OCS 5.x 开启「图片题优化」，且模型支持看图（DeepSeek 用 `deepseek-flash`；`deepseek-v4-pro` 是纯文本）
+- 雨课堂「自动考试」在 OCS 5.8.0/5.12.1 自身有适配缺陷（`type` 不传、填空题题干取不到、主观题没有 resolver），需用本仓库的 OCS 补丁版；详见 [docs/OCS雨课堂考试修复说明.md](docs/OCS雨课堂考试修复说明.md)
 - 连线题 / 完形填空 / 阅读理解：不处理，返回「未搜到」
 - 超星字体加密题（题干显示为方块/私有区字符）：无法识别，建议手动
 - 服务是单进程内存缓存（只缓存置信度 ≥ 0.6 的答案），重启后缓存清空

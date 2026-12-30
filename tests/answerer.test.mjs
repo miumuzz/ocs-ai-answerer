@@ -32,6 +32,14 @@ test('countBlanks：数题干里的空', () => {
   assert.equal(countBlanks('没有下划线的题'), 1);
 });
 
+test('normalizeType：OCS 传 unknown 时按题干关键字识别题型', () => {
+  assert.equal(normalizeType('unknown', [], '1. 判断题：中断服务函数执行完后会回到程序的中断断点处'), 'judgement');
+  assert.equal(normalizeType('unknown', [], '2. 多选题：下列关于中断的说法正确的是'), 'multiple');
+  assert.equal(normalizeType('unknown', [], '3. 单选题：下列哪项正确'), 'single');
+  assert.equal(normalizeType('unknown', [], '4. 简答题：简述负反馈对放大电路性能的影响'), 'completion');
+  assert.equal(normalizeType('', ['A. 1', 'B. 2'], '1. 判断题：……'), 'judgement');
+});
+
 test('normalizeType：OCS 题型映射与推断', () => {
   assert.equal(normalizeType('single', ['a', 'b']), 'single');
   assert.equal(normalizeType('multiple', ['a', 'b']), 'multiple');

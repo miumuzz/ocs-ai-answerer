@@ -140,10 +140,21 @@ export function countBlanks(title) {
 }
 
 /** OCS 的题型 + 兜底推断 */
-export function normalizeType(type, options) {
+export function normalizeType(type, options, title = '') {
   const t = String(type || '').toLowerCase();
   if (UNSUPPORTED.has(t)) return 'unsupported';
   if (TYPE_MAP[t]) return TYPE_MAP[t];
+
+  // OCS 的 type 可能缺失/为 unknown（例如雨课堂考试页旧适配器）
+  // 题干里若带题型字样，先按题干识别，避免把判断题/多选题当成单选或填空
+  const stem = String(title ?? '');
+  if (stem) {
+    if (/多选题|多项选择/.test(stem)) return 'multiple';
+    if (/判断题/.test(stem)) return 'judgement';
+    if (/单选题|单项选择/.test(stem)) return 'single';
+    if (/填空题|简答题|问答题|主观题|名词解释|论述题|计算题/.test(stem)) return 'completion';
+  }
+
   if (!options.length) return 'completion';
   if (options.length === 2) {
     const verdicts = options.map((o) => parseJudgement(o));
@@ -274,7 +285,7 @@ export class AiAnswerer {
         `题目带了 ${p.images.length} 张图片，只接收了 ${images.length} 张（上限 ${MAX_IMAGES} 张，或单张超过大小限制）`
       );
     }
-    const type = normalizeType(p.type, options);
+    const type = normalizeType(p.type, options, title);
     const question = title;
 
     if (!title) return { question, error: '题干为空' };
