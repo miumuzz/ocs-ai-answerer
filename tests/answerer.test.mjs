@@ -68,6 +68,107 @@ test('toOcsAnswer：填空按空连接', () => {
   assert.equal(r.answer, ['北京', '上海'].join(ANSWER_SEPARATOR));
 });
 
+test('toOcsAnswer：简答题（completion 无空）整段返回，不出现 ===', () => {
+  const r = toOcsAnswer({
+    type: 'completion',
+    aiAnswer: ['要点一', '要点二；要点三'],
+    options: [],
+    stem: '简述负反馈对放大电路性能的影响。',
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.answer.includes('==='), false);
+  assert.match(r.answer, /要点一\n要点二，要点三/);
+});
+
+test('toOcsAnswer：多空填空答案数量与空数一致，内部的分隔符被换成安全字符', () => {
+  const r = toOcsAnswer({
+    type: 'completion',
+    aiAnswer: ['提高；稳定性', '减小#失真', '额外'],
+    options: [],
+    stem: '引入负反馈可以____放大倍数的稳定性，____非线性失真。',
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.answer.split('===').length, 2);
+  assert.equal(r.answer, '提高，稳定性===减小＃失真，额外');
+});
+
+test('toOcsAnswer：多空填空只给了一个合写字符串时按分隔符拆开', () => {
+  const r = toOcsAnswer({
+    type: 'completion',
+    aiAnswer: '提高；减小',
+    options: [],
+    stem: '引入负反馈可以____放大倍数的稳定性，____非线性失真。',
+  });
+  assert.equal(r.answer, '提高===减小');
+});
+
+test('toOcsAnswer：short 类型返回整段纯文本', () => {
+  const r = toOcsAnswer({ type: 'short', aiAnswer: ['要点一', '要点二'], options: [] });
+  assert.equal(r.ok, true);
+  assert.equal(r.answer, '要点一\n要点二');
+});
+
+/** OCS 5.0 的 splitAnswer + resolveCompletion 简化复刻，用来验证返回格式能真正被 OCS 填进去 */
+function ocsSplitAnswer(answer, separators = ['===', '#', '---', '###', '|', ';', '；']) {
+  const s = String(answer ?? '').trim();
+  if (!s) return [];
+  for (const sep of separators) {
+    if (s.split(sep).length > 1) {
+      return s.split(sep).map((x) => x.trim()).filter(Boolean);
+    }
+  }
+  return [s];
+}
+function ocsResolveCompletion(answerGroups, blankCount) {
+  for (const answers of answerGroups) {
+    let ans = answers.filter(Boolean);
+    if (ans.length === 1) ans = ocsSplitAnswer(ans[0]);
+    if (ans.length !== 0 && (ans.length === blankCount || blankCount === 1)) {
+      if (ans.length === blankCount) return { finish: true, answers: ans };
+      return { finish: true, answers: [ans.join(' ')] };
+    }
+  }
+  return { finish: false };
+}
+
+test('兼容 OCS：简答/填空返回格式能被 OCS 的 completion 解析器接受', () => {
+  const short = toOcsAnswer({
+    type: 'completion',
+    aiAnswer: ['负反馈降低增益；', '提高稳定性。'],
+    options: [],
+    stem: '简述负反馈对放大电路性能的影响。',
+  });
+  const simShort = ocsResolveCompletion([[short.answer]], 1);
+  assert.equal(simShort.finish, true);
+  assert.equal(simShort.answers.length, 1);
+  assert.match(simShort.answers[0], /负反馈降低增益/);
+
+  const fill = toOcsAnswer({
+    type: 'completion',
+    aiAnswer: ['提高', '减小'],
+    options: [],
+    stem: '引入负反馈可以____放大倍数的稳定性，____非线性失真。',
+  });
+  const simFill = ocsResolveCompletion([[fill.answer]], 2);
+  assert.equal(simFill.finish, true);
+  assert.deepEqual(simFill.answers, ['提高', '减小']);
+});
+
+test('AiAnswerer：填空/简答不套用置信度门槛', async () => {
+  const ai = { chat: async () => ({ content: '{"answer":"北京===上海","confidence":0.05}' }) };
+  const answerer = new AiAnswerer({
+    config: makeConfig({ answer: { confidence: 0.35, guessWhenUnsure: false } }),
+    ai,
+    bank: fakeBank(),
+  });
+  const res = await answerer.answer({
+    title: '中国的首都是____，最大的城市是____。',
+    options: '',
+    type: 'completion',
+  });
+  assert.equal(res.answer, '北京===上海');
+});
+
 test('toOcsAnswer：答案对不上选项时返回 not ok', () => {
   const r = toOcsAnswer({ type: 'single', aiAnswer: '秦始皇', options: splitOcsOptions(OCS_OPTIONS) });
   assert.equal(r.ok, false);

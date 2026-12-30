@@ -50,6 +50,23 @@ test('提示词：图片题按 图片1..N 说明并构造多模态消息', () =>
   });
 });
 
+test('提示词：completion 无空按简答处理，有空按填空处理', () => {
+  const shortText = buildQuestionPrompt(
+    { type: 'completion', stem: '简述负反馈对放大电路性能的影响。', options: [], blanks: 0 },
+    {}
+  );
+  assert.match(shortText, /简答/);
+  assert.match(shortText, /完整答案/);
+  assert.equal(/\["第一空","第二空"\]/.test(shortText), false);
+
+  const fillText = buildQuestionPrompt(
+    { type: 'completion', stem: '引入负反馈可以____稳定性，____失真。', options: [], blanks: 2 },
+    {}
+  );
+  assert.match(fillText, /2 个空/);
+  assert.match(fillText, /\["第一空","第二空"\]/);
+});
+
 test('提示词：无图片时 content 仍是字符串（兼容所有服务商）', () => {
   const msgs = buildMessages({ type: 'single', stem: '1', options: [{ label: 'A', text: 'A. 1' }] }, {});
   assert.equal(typeof msgs[1].content, 'string');

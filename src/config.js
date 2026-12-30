@@ -140,7 +140,7 @@ export function validateConfig(config = loadConfig()) {
   const problems = [];
   const { api } = config;
   if (!api.baseUrl || !/^https?:\/\//i.test(api.baseUrl)) problems.push('接口地址必须以 http(s):// 开头');
-  if (!api.model) problems.push('没有填写模型名（例如 deepseek-chat）');
+  if (!api.model) problems.push('没有填写模型名（例如 deepseek-flash）');
   if (!api.apiKey && !/127\.0\.0\.1|localhost/i.test(api.baseUrl || '')) problems.push('没有填写 API Key');
   if (!(config.answer.confidence >= 0 && config.answer.confidence <= 1)) problems.push('置信度阈值应在 0~1 之间');
   return problems;

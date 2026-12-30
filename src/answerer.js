@@ -125,10 +125,16 @@ function pickText(...values) {
   return '';
 }
 
+const BLANK_MARKER_RE = /[_＿]{2,}|（\s*）|\(\s*\)/g;
+
+/** 题干里是否有明确空格标记（____ / （ ）） */
+export function hasBlankMarkers(title) {
+  return Boolean(String(title ?? '').match(BLANK_MARKER_RE));
+}
+
 /** 数一数题干里有几个空 */
 export function countBlanks(title) {
-  const t = String(title ?? '');
-  const runs = t.match(/[_＿]{2,}|（\s*）|\(\s*\)/g);
+  const runs = String(title ?? '').match(BLANK_MARKER_RE);
   if (runs && runs.length) return runs.length;
   return 1;
 }
@@ -147,12 +153,63 @@ export function normalizeType(type, options) {
 }
 
 /**
+ * OCS 会把答案按分隔符（=== / # / --- / ### / | / ; / ；）再拆一次。
+ * 单个空或整段简答的答案里如果含有这些字符，会被 OCS 误拆成多段，这里换成等义的
+ * 安全字符（换行不是 OCS 的分隔符，所以多段/分点仍用换行保留）。
+ */
+function sanitizeOcsSeparators(text) {
+  return String(text ?? '')
+    .replace(/={3,}/g, '＝')
+    .replace(/###/g, '＃＃＃')
+    .replace(/#/g, '＃')
+    .replace(/-{3,}/g, '—')
+    .replace(/\|/g, '｜')
+    .replace(/[;；]/g, '，')
+    .trim();
+}
+
+function ocsFreeText(answerRaw) {
+  return sanitizeOcsSeparators(splitFillAnswer(answerRaw).filter(Boolean).join('\n'));
+}
+
+/**
  * AI 答案 → OCS 能用的答案字符串
+ * @param {{type:string, aiAnswer:any, options?:string[], stem?:string}} args
  * @returns {{ok:boolean, answer?:string, detail?:string}}
  */
-export function toOcsAnswer({ type, aiAnswer, options }) {
-  if (type === 'completion' || type === 'short') {
-    const texts = splitFillAnswer(aiAnswer).filter(Boolean);
+export function toOcsAnswer({ type, aiAnswer, options, stem = '' }) {
+  if (type === 'short') {
+    const text = ocsFreeText(aiAnswer);
+    if (!text) return { ok: false, detail: '简答答案为空' };
+    return { ok: true, answer: text };
+  }
+
+  if (type === 'completion') {
+    let parts = splitFillAnswer(aiAnswer).filter(Boolean);
+    // stem 为空时保持旧调用方语义（多段用 === 连接）
+    const stemKnown = typeof stem === 'string' && stem.length > 0;
+    const blanks = stemKnown ? (hasBlankMarkers(stem) ? countBlanks(stem) : 0) : parts.length;
+
+    if (blanks <= 1) {
+      // 简答/论述/计算，或只有一个空的填空：整段返回，绝不加 ===
+      const text = sanitizeOcsSeparators(parts.join('\n'));
+      if (!text) return { ok: false, detail: '答案为空' };
+      return { ok: true, answer: text };
+    }
+
+    // 多空填空：答案段数必须等于空数，否则 OCS 会判定「答案无法填入」
+    if (parts.length < blanks) {
+      parts = parts.flatMap((p) =>
+        String(p)
+          .split(/={3,}|#{1,}|-{3,}|\|+|[;；]|\n+/)
+          .map((x) => x.trim())
+          .filter(Boolean)
+      );
+    }
+    if (parts.length > blanks) {
+      parts = [...parts.slice(0, blanks - 1), parts.slice(blanks - 1).join('，')];
+    }
+    const texts = parts.map(sanitizeOcsSeparators).filter(Boolean);
     if (!texts.length) return { ok: false, detail: '填空答案为空' };
     return { ok: true, answer: texts.join(ANSWER_SEPARATOR) };
   }
@@ -239,7 +296,8 @@ export class AiAnswerer {
       type,
       stem: title,
       options: options.map((text, i) => ({ label: String.fromCharCode(65 + i), text })),
-      blanks: type === 'completion' ? countBlanks(title) : 0,
+      // 有明确空格标记才算填空；没有标记的是简答/论述/计算（OCS 同样发 completion）
+      blanks: type === 'completion' && hasBlankMarkers(title) ? countBlanks(title) : 0,
       images,
     };
 
@@ -282,10 +340,13 @@ export class AiAnswerer {
       return { question, error: '模型没有返回可解析的答案' };
     }
 
-    // 置信度门槛：默认「没把握就不提交」，留给其它题库 / 人工，避免把猜测当答案提交
+    // 置信度门槛：默认「没把握就不提交」，留给其它题库 / 人工，避免把猜测当答案提交。
+    // 但填空/简答没有选项可兜底，被门槛拦下等于整题空白，所以不套用该门槛。
     const minConfidence = Number(this.config.answer && this.config.answer.confidence);
     const guessWhenUnsure = this.config.answer ? this.config.answer.guessWhenUnsure !== false : true;
+    const gateApplies = type !== 'completion' && type !== 'short';
     if (
+      gateApplies &&
       !guessWhenUnsure &&
       typeof parsed.confidence === 'number' &&
       Number.isFinite(minConfidence) &&
@@ -296,7 +357,7 @@ export class AiAnswerer {
       return { question, error: `置信度 ${parsed.confidence.toFixed(2)} 低于阈值 ${minConfidence}，未作答` };
     }
 
-    const converted = toOcsAnswer({ type, aiAnswer: parsed.answer, options });
+    const converted = toOcsAnswer({ type, aiAnswer: parsed.answer, options, stem: title });
     if (!converted.ok) {
       this.stats.failed++;
       this.log('warn', `答案无法落到选项：${converted.detail}（原始答案 ${truncate(String(parsed.answer), 40)}）`);
