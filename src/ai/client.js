@@ -8,12 +8,13 @@ import { backoff, sleep, truncate } from '../util/misc.js';
 import { resolveChatUrl } from '../config.js';
 
 export class ApiError extends Error {
-  constructor(message, { status = 0, detail = '', retryable = false } = {}) {
+  constructor(message, { status = 0, detail = '', retryable = false, truncated = false } = {}) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.detail = detail;
     this.retryable = retryable;
+    this.truncated = truncated;
   }
 }
 
@@ -166,12 +167,13 @@ export class AIClient {
               : '';
           throw new ApiError(`模型返回了空内容（finish_reason=${finishReason || 'unknown'}）${hint}`, {
             detail: res.text,
+            truncated: finishReason === 'length',
           });
         }
         if (finishReason === 'length') {
           throw new ApiError(
             `模型输出被截断（finish_reason=length）：请调大 max_tokens（当前 ${body.max_tokens}）`,
-            { detail: res.text }
+            { detail: res.text, truncated: true }
           );
         }
         return {

@@ -33,8 +33,8 @@ const DEFAULT_SETTINGS = {
   model: PROVIDERS.deepseek.model,
   subject: '',
   temperature: 0.2,
-  // 思考模式的思维链也计入 max_tokens，给足预算避免被截断；超时同样要放宽
-  maxTokens: 4096,
+  // 思考模式的思维链也计入 max_tokens；实测单题约 0.1~0.5k，8192 留足余量，截断时自动翻倍重试
+  maxTokens: 8192,
   timeout: 45000,
   // auto = 跟随模型默认（deepseek-flash 默认开启思考）；off / low / high / max
   thinking: 'auto',
@@ -77,7 +77,7 @@ function toAiConfig(settings) {
       apiKey: settings.apiKey,
       model: settings.model,
       temperature: Number(settings.temperature) || 0.2,
-      maxTokens: Number(settings.maxTokens) || 4096,
+      maxTokens: Number(settings.maxTokens) || 8192,
       timeout: Number(settings.timeout) || 45000,
       thinking: settings.thinking || 'auto',
       jsonMode: true,
@@ -331,7 +331,7 @@ function current() {
     model: $('model').value.trim(),
     subject: $('subject').value.trim(),
     temperature: Number($('temperature').value) || 0.2,
-    maxTokens: Number($('maxTokens').value) || 4096,
+    maxTokens: Number($('maxTokens').value) || 8192,
     thinking: $('thinking').value,
     minConfidence: Number.isFinite(mc) ? mc : 0.35,
     guessWhenUnsure: $('guessWhenUnsure').value === 'true',
@@ -474,7 +474,7 @@ export function createServer({ settingsProvider = readSettings, settingsWriter =
           model: String(body.model || '').trim(),
           subject: String(body.subject || '').trim(),
           temperature: Number(body.temperature) || 0.2,
-          maxTokens: Number(body.maxTokens) || 4096,
+          maxTokens: Number(body.maxTokens) || 8192,
           ...(thinking ? { thinking } : {}),
           ...(Number.isFinite(mc) ? { minConfidence: Math.min(1, Math.max(0, mc)) } : {}),
           guessWhenUnsure,

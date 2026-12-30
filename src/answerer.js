@@ -37,7 +37,28 @@ const TYPE_MAP = {
 const UNSUPPORTED = new Set(['line', 'fill', 'reader']);
 
 /** 单题最多带几张图（OCS 可能把题干和每个选项的图都传上来） */
-export const MAX_IMAGES = 8;
+export const MAX_IMAGES = 12;
+
+/**
+ * 调用模型；如果输出被 max_tokens 截断（finish_reason=length），自动把预算翻倍重试，
+ * 最多 3 次、封顶 32768。设置页的 max_tokens 只是初始预算。
+ */
+async function chatWithBudget(client, messages, maxTokens, log = () => {}) {
+  let budget = Math.max(256, Number(maxTokens) || 8192);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await client.chat(messages, { maxTokens: budget });
+    } catch (err) {
+      if (err && err.truncated && budget < 32768 && attempt < 2) {
+        const next = Math.min(32768, budget * 2);
+        log('warn', `模型输出被截断（max_tokens=${budget}），提高到 ${next} 重试`);
+        budget = next;
+        continue;
+      }
+      throw err;
+    }
+  }
+}
 /** 单张图片 data URL 的长度上限（约 6MB 二进制），超过就丢弃，避免请求体过大 */
 const MAX_IMAGE_CHARS = 8 * 1024 * 1024;
 
@@ -190,6 +211,12 @@ export class AiAnswerer {
     const title = pickText(p.suggestion_title, p.title).trim();
     const options = splitOcsOptions(pickText(p.suggestion_options) || p.options);
     const images = parseOcsImages(p.images);
+    if (Array.isArray(p.images) && p.images.length > images.length) {
+      this.log(
+        'warn',
+        `题目带了 ${p.images.length} 张图片，只接收了 ${images.length} 张（上限 ${MAX_IMAGES} 张，或单张超过大小限制）`
+      );
+    }
     const type = normalizeType(p.type, options);
     const question = title;
 
@@ -221,16 +248,22 @@ export class AiAnswerer {
     let parsed = null;
     let res = null;
     try {
-      res = await client.chat(messages, {
-        maxTokens: Math.max(256, Number(this.config.api.maxTokens) || 4096),
-      });
+      res = await chatWithBudget(
+        client,
+        messages,
+        Math.max(256, Number(this.config.api.maxTokens) || 8192),
+        this.log
+      );
       this.stats.asked++;
       parsed = parseModelOutput(res.content, type);
 
       if (!parsed.ok) {
-        const repaired = await client.chat(buildRepairMessages(messages, res.content, parsed.error || 'JSON 不合法'), {
-          maxTokens: 512,
-        });
+        const repaired = await chatWithBudget(
+          client,
+          buildRepairMessages(messages, res.content, parsed.error || 'JSON 不合法'),
+          1024,
+          this.log
+        );
         this.stats.asked++;
         parsed = parseModelOutput(repaired.content, type);
       }

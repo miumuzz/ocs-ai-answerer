@@ -144,7 +144,7 @@ test('chat()：空内容且 finish_reason=length 时提示调大 max_tokens', as
     const client = new AIClient(makeConfig());
     await assert.rejects(
       () => client.chat([{ role: 'user', content: '题目 json' }], { retry: 0, maxTokens: 1024 }),
-      /max_tokens|截断/
+      (err) => err.truncated === true && /max_tokens|截断/.test(err.message)
     );
   } finally {
     gm.restore();

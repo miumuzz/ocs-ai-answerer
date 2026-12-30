@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { DEFAULT_CONFIG, mergeDeep } from '../src/config.js';
+import { ApiError } from '../src/ai/client.js';
 import {
   AiAnswerer,
   countBlanks,
@@ -226,6 +227,46 @@ test('AiAnswerer：低置信度答案（低于缓存下限）不写缓存', asyn
   const res = await answerer.answer({ title: '中国的首都是哪座城市？', options: OCS_OPTIONS, type: 'single' });
   assert.equal(res.answer, 'B. 北京');
   assert.equal(puts, 0);
+});
+
+test('AiAnswerer：输出被截断（finish_reason=length）时自动翻倍 max_tokens 重试', async () => {
+  const budgets = [];
+  let calls = 0;
+  const ai = {
+    chat: async (_messages, opts) => {
+      budgets.push(opts.maxTokens);
+      calls++;
+      if (calls === 1) throw new ApiError('模型输出被截断', { truncated: true });
+      return { content: '{"answer":"B","confidence":0.9}' };
+    },
+  };
+  const answerer = new AiAnswerer({
+    config: makeConfig({ api: { maxTokens: 512 } }),
+    ai,
+    bank: fakeBank(),
+  });
+  const res = await answerer.answer({ title: '中国的首都是哪座城市？', options: OCS_OPTIONS, type: 'single' });
+  assert.equal(res.answer, 'B. 北京');
+  assert.deepEqual(budgets, [512, 1024]);
+});
+
+test('AiAnswerer：连续截断超过重试次数时返回错误（不会吞掉结果）', async () => {
+  let calls = 0;
+  const ai = {
+    chat: async () => {
+      calls++;
+      throw new ApiError('模型输出被截断', { truncated: true });
+    },
+  };
+  const answerer = new AiAnswerer({
+    config: makeConfig({ api: { maxTokens: 512 } }),
+    ai,
+    bank: fakeBank(),
+  });
+  const res = await answerer.answer({ title: '中国的首都是哪座城市？', options: OCS_OPTIONS, type: 'single' });
+  assert.equal(calls, 3);
+  assert.equal(res.answer, undefined);
+  assert.match(res.error, /截断/);
 });
 
 function fakeBank(overrides = {}) {

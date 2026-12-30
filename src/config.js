@@ -22,7 +22,8 @@ export const DEFAULT_CONFIG = {
     apiKey: '',
     model: PROVIDERS.deepseek.model,
     temperature: 0.2,
-    maxTokens: 1024,
+    /** 思考模式的思维链也计入 max_tokens；8192 对单题足够，截断时 answerer 会自动翻倍重试 */
+    maxTokens: 8192,
     timeout: 60000,
     jsonMode: true,
     /**
